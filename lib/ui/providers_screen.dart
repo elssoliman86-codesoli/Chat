@@ -9,6 +9,14 @@ import 'model_list.dart';
 import 'theme.dart';
 import 'glass/glass.dart';
 
+/// A provider counts as connected only after a real test succeeded with its current settings (or its selected model
+/// answered the health test of the model list).
+bool _connected(ProviderConfig p) {
+  if (p.isVerified) return true;
+  final h = p.health[p.model];
+  return h != null && h >= 200 && h < 300;
+}
+
 class ProvidersScreen extends StatelessWidget {
   const ProvidersScreen({super.key});
 
@@ -44,6 +52,7 @@ class ProvidersScreen extends StatelessWidget {
       baseUrl: preset.baseUrl,
       model: preset.model,
       pdfNative: preset.pdfNative,
+      apiProtocol: preset.protocol,
     );
     await Navigator.push(context, CupertinoPageRoute<void>(builder: (_) => ProviderEditScreen(provider: p, isNew: true)));
   }
@@ -70,7 +79,9 @@ class ProvidersScreen extends StatelessWidget {
               for (final p in store.providers)
                 Cell(
                   title: p.name,
-                  subtitle: '${p.model.isEmpty ? 'no model' : shortModelName(p.model)} · ${p.models.length} models',
+                  subtitle: '${p.model.isEmpty ? 'no model' : shortModelName(p.model)} · ${p.models.length} models'
+                      '${p.kind == ProviderKind.openai && p.apiProtocol == ApiProtocol.responses ? ' · Responses' : ''}'
+                      ' · ${_connected(p) ? 'connected' : 'not tested'}',
                   icon: CupertinoIcons.cloud_fill,
                   color: p.apiKey.isEmpty && !p.baseUrl.startsWith('http://') ? iosOrange : null,
                   chevron: true,
@@ -105,6 +116,8 @@ class _ProviderEditScreenState extends State<ProviderEditScreen> {
   late final TextEditingController _model = TextEditingController(text: _p.model);
   late final TextEditingController _tokens = TextEditingController(text: '${_p.maxTokens}');
   late ProviderKind _kind = _p.kind;
+  late ApiProtocol _protocol = _p.apiProtocol;
+  late String _verified = _p.verified;
   late bool _pdf = _p.pdfNative;
   late bool _tools = _p.supportsTools;
   late List<String> _models = List<String>.of(_p.models);
@@ -126,6 +139,7 @@ class _ProviderEditScreenState extends State<ProviderEditScreen> {
         id: _p.id,
         name: _name.text.trim().isEmpty ? 'Provider' : _name.text.trim(),
         kind: _kind,
+        apiProtocol: _protocol,
         baseUrl: _url.text.trim(),
         apiKey: _key.text.trim(),
         models: _models,
@@ -149,10 +163,78 @@ class _ProviderEditScreenState extends State<ProviderEditScreen> {
         if (_model.text.trim().isEmpty && list.isNotEmpty) _model.text = list.first;
       });
     } catch (e) {
-      if (mounted) setState(() => _status = 'Could not fetch models: $e');
+      if (mounted) setState(() => _status = 'Could not fetch models: ${withConnectionHint(e.toString(), responses: _protocol == ApiProtocol.responses)}');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// One real streamed request: the reply must contain text. Returns the text, or throws.
+  Future<String> _probe(ProviderConfig d) async {
+    final abort = AbortHandle();
+    final out = StringBuffer();
+    try {
+      final request = LlmRequest(
+        system: 'Reply with the single word OK.',
+        messages: [ChatMessage(role: 'user', text: 'Test')],
+        model: d.model,
+      );
+      await for (final e in createClient(d).stream(request, abort).timeout(const Duration(seconds: 90))) {
+        if (e is TextDelta) out.write(e.text);
+        if (out.length > 40) break;
+      }
+    } finally {
+      abort.abort();
+    }
+    final text = out.toString().trim();
+    if (text.isEmpty) throw LlmException('The connection worked but the model sent no text.');
+    return text;
+  }
+
+  /// A real tool round trip: the model must call a tool, and then accept its result.
+  Future<String> _probeTools(ProviderConfig d) async {
+    const spec = ToolSpec(
+      name: 'echo',
+      description: 'Returns the text it is given.',
+      parameters: <String, dynamic>{
+        'type': 'object',
+        'properties': <String, dynamic>{
+          'text': <String, dynamic>{'type': 'string', 'description': 'Text to echo'},
+        },
+        'required': <String>['text'],
+      },
+    );
+    final client = createClient(d);
+    final history = <ChatMessage>[ChatMessage(role: 'user', text: 'Call the echo tool with the text "ping", then tell me what it returned.')];
+    ToolCall? call;
+    var abort = AbortHandle();
+    try {
+      await for (final e in client
+          .stream(LlmRequest(system: 'You must use the echo tool.', messages: history, model: d.model, tools: const [spec]), abort)
+          .timeout(const Duration(seconds: 90))) {
+        if (e is ToolCallDone) call = e.call;
+      }
+    } finally {
+      abort.abort();
+    }
+    if (call == null) return 'the model answered without calling the test tool (it may still support tools)';
+    history
+      ..add(ChatMessage(role: 'assistant', toolCalls: [call]))
+      ..add(ChatMessage(role: 'tool', text: 'pong', toolCallId: call.id, toolName: call.name));
+    abort = AbortHandle();
+    final out = StringBuffer();
+    try {
+      await for (final e in client
+          .stream(LlmRequest(system: 'You must use the echo tool.', messages: history, model: d.model, tools: const [spec]), abort)
+          .timeout(const Duration(seconds: 90))) {
+        if (e is TextDelta) out.write(e.text);
+        if (out.length > 200) break;
+      }
+    } finally {
+      abort.abort();
+    }
+    if (out.toString().trim().isEmpty) throw LlmException('the tool result was accepted but no answer followed');
+    return '';
   }
 
   Future<void> _test() async {
@@ -161,28 +243,71 @@ class _ProviderEditScreenState extends State<ProviderEditScreen> {
       setState(() => _status = 'Type or pick a model first.');
       return;
     }
+    if (d.baseUrl.isEmpty || !d.baseUrl.startsWith('http')) {
+      setState(() => _status = 'The Base URL must start with http:// or https://');
+      return;
+    }
     setState(() {
       _busy = true;
-      _status = 'Testing…';
+      _status = 'Testing ${d.kind == ProviderKind.openai ? protocolLabel(d.apiProtocol) : d.kind.name}…';
     });
-    final abort = AbortHandle();
+    final lines = <String>[];
+    var ok = false;
     try {
-      final out = StringBuffer();
-      final request = LlmRequest(
-        system: 'Reply with the single word OK.',
-        messages: [ChatMessage(role: 'user', text: 'Test')],
-        model: d.model,
-      );
-      await for (final e in createClient(d).stream(request, abort)) {
-        if (e is TextDelta) out.write(e.text);
-        if (out.length > 40) break;
+      final watch = Stopwatch()..start();
+      try {
+        final reply = await _probe(d);
+        ok = true;
+        lines.add('✓ Connected and streaming (${watch.elapsedMilliseconds} ms). Reply: $reply');
+      } catch (e) {
+        final first = withConnectionHint(e.toString(), responses: d.apiProtocol == ApiProtocol.responses);
+        lines.add('✗ ${d.kind == ProviderKind.openai ? protocolLabel(d.apiProtocol) : 'Test'} failed: $first');
+        // The other OpenAI protocol may be the one this address speaks (Jarvis only offers Responses, for example).
+        if (d.kind == ProviderKind.openai) {
+          final other = d.apiProtocol == ApiProtocol.responses ? ApiProtocol.chat : ApiProtocol.responses;
+          final alt = ProviderConfig(
+            id: d.id,
+            name: d.name,
+            kind: d.kind,
+            baseUrl: d.baseUrl,
+            apiKey: d.apiKey,
+            model: d.model,
+            apiProtocol: other,
+            supportsTools: d.supportsTools,
+          );
+          if (mounted) setState(() => _status = '${lines.join('\n')}\nTrying ${protocolLabel(other)}…');
+          try {
+            final reply = await _probe(alt);
+            ok = true;
+            _protocol = other;
+            lines.add('✓ ${protocolLabel(other)} works with this address, so the API protocol was switched to it. Reply: $reply');
+          } catch (e2) {
+            lines.add('✗ ${protocolLabel(other)} also failed: ${withConnectionHint(e2.toString(), responses: other == ApiProtocol.responses)}');
+          }
+        }
       }
-      if (mounted) setState(() => _status = 'Works. Reply: ${out.toString().trim()}');
-    } catch (e) {
-      if (mounted) setState(() => _status = 'Failed: $e');
+      if (ok) {
+        final good = _draft();
+        _verified = good.fingerprint;
+        if (good.supportsTools) {
+          if (mounted) setState(() => _status = '${lines.join('\n')}\nTesting tools…');
+          try {
+            final note = await _probeTools(good);
+            lines.add(note.isEmpty ? '✓ Tools work (a tool call and its result went through).' : '• Tools: $note.');
+          } catch (e) {
+            lines.add('✗ Tools failed: ${withConnectionHint(e.toString(), responses: good.apiProtocol == ApiProtocol.responses)}\n   Turn off "Supports tools" below if this model cannot use them.');
+          }
+        }
+      } else {
+        _verified = '';
+      }
     } finally {
-      abort.abort();
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _status = lines.join('\n');
+        });
+      }
     }
   }
 
@@ -197,7 +322,9 @@ class _ProviderEditScreenState extends State<ProviderEditScreen> {
       ..model = d.model
       ..pdfNative = d.pdfNative
       ..supportsTools = d.supportsTools
+      ..apiProtocol = d.apiProtocol
       ..maxTokens = d.maxTokens;
+    _p.verified = _verified == _p.fingerprint ? _verified : '';
     if (!store.providers.contains(_p)) {
       store.providers.add(_p);
       if (store.settings.defaultProviderId.isEmpty) {
@@ -277,6 +404,21 @@ class _ProviderEditScreenState extends State<ProviderEditScreen> {
               ),
             ),
           ),
+          if (_kind == ProviderKind.openai)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+              child: SizedBox(
+                width: double.infinity,
+                child: CupertinoSlidingSegmentedControl<ApiProtocol>(
+                  groupValue: _protocol,
+                  children: const {
+                    ApiProtocol.chat: Padding(padding: EdgeInsets.symmetric(vertical: 6), child: Text('Chat Completions')),
+                    ApiProtocol.responses: Padding(padding: EdgeInsets.symmetric(vertical: 6), child: Text('Responses')),
+                  },
+                  onValueChanged: (v) => setState(() => _protocol = v ?? _protocol),
+                ),
+              ),
+            ),
           FieldCell(
             controller: _url,
             label: 'Base URL',

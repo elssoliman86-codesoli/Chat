@@ -5,6 +5,19 @@ import 'package:flutter/foundation.dart';
 /// Which wire protocol a provider speaks.
 enum ProviderKind { openai, anthropic, gemini }
 
+/// Which API an OpenAI-style provider speaks: the classic Chat Completions ("/chat/completions") or the newer
+/// Responses API ("/responses"). Other provider kinds ignore it.
+enum ApiProtocol { chat, responses }
+
+ApiProtocol protocolFromName(String? name) {
+  for (final p in ApiProtocol.values) {
+    if (p.name == name) return p;
+  }
+  return ApiProtocol.chat;
+}
+
+String protocolLabel(ApiProtocol p) => p == ApiProtocol.responses ? 'Responses' : 'Chat Completions';
+
 ProviderKind kindFromName(String? name) {
   for (final k in ProviderKind.values) {
     if (k.name == name) return k;
@@ -22,6 +35,7 @@ class ProviderPreset {
     this.pdfNative = false,
     this.needsKey = true,
     this.note = '',
+    this.protocol = ApiProtocol.chat,
   });
 
   final String name;
@@ -31,6 +45,7 @@ class ProviderPreset {
   final bool pdfNative;
   final bool needsKey;
   final String note;
+  final ApiProtocol protocol;
 }
 
 const List<ProviderPreset> providerPresets = [
@@ -109,6 +124,20 @@ const List<ProviderPreset> providerPresets = [
       needsKey: false,
       note: 'Use your computer\'s IP instead of localhost'),
   ProviderPreset(
+      name: 'Jarvis AI',
+      kind: ProviderKind.openai,
+      baseUrl: 'https://jarvisai.to/v1',
+      model: '',
+      protocol: ApiProtocol.responses,
+      note: 'OpenAI Responses API. Paste your key, fetch the models, then press Test connection'),
+  ProviderPreset(
+      name: 'Custom (OpenAI Responses API)',
+      kind: ProviderKind.openai,
+      baseUrl: 'https://',
+      model: '',
+      protocol: ApiProtocol.responses,
+      note: 'For gateways that only offer /v1/responses'),
+  ProviderPreset(
       name: 'Custom (OpenAI compatible)',
       kind: ProviderKind.openai,
       baseUrl: 'https://',
@@ -127,6 +156,8 @@ class ProviderConfig {
     this.pdfNative = false,
     this.supportsTools = true,
     this.maxTokens = 8192,
+    this.apiProtocol = ApiProtocol.chat,
+    this.verified = '',
     List<String>? noVision,
     Map<String, int>? health,
     Map<String, String>? reasoningEffort,
@@ -145,6 +176,19 @@ class ProviderConfig {
   bool pdfNative;
   bool supportsTools;
   int maxTokens;
+
+  /// Chat Completions or Responses (only for OpenAI-style providers).
+  ApiProtocol apiProtocol;
+
+  /// What a real, successful test of this provider looked like ([fingerprint] at that time). The provider counts
+  /// as connected only while this still matches what is configured: changing the address, key, model or protocol
+  /// means it has to be tested again.
+  String verified;
+
+  /// Describes the settings that decide whether the connection works.
+  String get fingerprint => _fnv('${kind.name}|${kind == ProviderKind.openai ? apiProtocol.name : ''}|${baseUrl.trim()}|${apiKey.trim()}|${model.trim()}');
+
+  bool get isVerified => verified.isNotEmpty && verified == fingerprint;
 
   /// Models that answered an image with a "no multimodal" error.
   List<String> noVision;
@@ -168,6 +212,8 @@ class ProviderConfig {
         'pdfNative': pdfNative,
         'supportsTools': supportsTools,
         'maxTokens': maxTokens,
+        'apiProtocol': apiProtocol.name,
+        'verified': verified,
         'noVision': noVision,
         'health': health,
         'reasoningEffort': reasoningEffort,
@@ -184,10 +230,21 @@ class ProviderConfig {
         pdfNative: j['pdfNative'] as bool? ?? false,
         supportsTools: j['supportsTools'] as bool? ?? true,
         maxTokens: (j['maxTokens'] as num?)?.toInt() ?? 8192,
+        apiProtocol: protocolFromName(j['apiProtocol'] as String?),
+        verified: j['verified'] as String? ?? '',
         noVision: (j['noVision'] as List?)?.whereType<String>().toList(),
         health: (j['health'] as Map?)?.map((k, v) => MapEntry(k.toString(), (v as num).toInt())),
         reasoningEffort: (j['reasoningEffort'] as Map?)?.map((k, v) => MapEntry(k.toString(), v.toString())),
       );
+}
+
+/// A short stable hash (FNV-1a) so the key itself is not copied into the "verified" marker.
+String _fnv(String text) {
+  var h = 0x811c9dc5;
+  for (final u in text.codeUnits) {
+    h = ((h ^ u) * 0x01000193) & 0xFFFFFFFF;
+  }
+  return h.toRadixString(16);
 }
 
 int _idCounter = 0;

@@ -8,6 +8,7 @@ import '../core/models.dart';
 import 'anthropic.dart';
 import 'gemini.dart';
 import 'openai_compat.dart';
+import 'openai_responses.dart';
 
 class ToolSpec {
   const ToolSpec({required this.name, required this.description, required this.parameters});
@@ -205,7 +206,7 @@ LlmClient createClient(ProviderConfig config) {
     case ProviderKind.gemini:
       return GeminiClient(config);
     case ProviderKind.openai:
-      return OpenAiCompatClient(config);
+      return config.apiProtocol == ApiProtocol.responses ? OpenAiResponsesClient(config) : OpenAiCompatClient(config);
   }
 }
 
@@ -247,6 +248,27 @@ String errorMessage(int status, String body) {
   if (detail.isEmpty) detail = body;
   if (detail.length > 400) detail = detail.substring(0, 400);
   return 'HTTP $status: $detail'.trim();
+}
+
+/// Adds a plain-language hint to an "HTTP nnn: …" error so it says what to check (key, address, protocol, quota).
+String withConnectionHint(String message, {required bool responses}) {
+  final m = RegExp(r'^HTTP (\d{3})').firstMatch(message);
+  if (m == null) return message;
+  final code = int.parse(m.group(1)!);
+  final other = responses ? 'Chat Completions' : 'Responses';
+  String? hint;
+  if (code == 401 || code == 403) {
+    hint = 'Check the API key, and that this key is allowed to use this model.';
+  } else if (code == 404) {
+    hint = 'The endpoint or the model was not found. Check the Base URL (it usually ends with /v1) and the model ID, or try the $other API protocol.';
+  } else if (code == 405) {
+    hint = 'This address does not accept this kind of request. Check the Base URL and the API protocol ($other may be the right one).';
+  } else if (code == 429) {
+    hint = 'Too many requests, or the quota of this key is used up.';
+  } else if (code >= 500) {
+    hint = 'The provider or its gateway failed. Try again later or pick another model.';
+  }
+  return hint == null ? message : '$message\n→ $hint';
 }
 
 String _encodeBody(Object body) => jsonEncode(body);
