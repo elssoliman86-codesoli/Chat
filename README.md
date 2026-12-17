@@ -406,6 +406,19 @@ Chat menu (⋮) → **Full Windows scan**. One tap, no setup questions:
 Honest limits: it only reads, so it cannot *prove* a PC is clean (a rootkit may hide from remote checks), some logs need an administrator account on the PC, and ssh must log in without typing a password (a key, or a host saved in the app). Verified here only by unit tests with a simulated Termux; it has not been run against a real Windows PC.
 
 
+## Providers: Chat Completions and Responses
+
+Every OpenAI-style provider has its own **API protocol** (Settings → Providers → the provider): *Chat Completions*
+(`/chat/completions`, what OpenAI-compatible services use) or *Responses* (`/responses`, the newer OpenAI API that some
+gateways such as Jarvis AI offer). Base URL, API key and model ID are separate fields. The Responses client is stateless,
+streams text, reasoning summaries and tool calls, and falls back to a whole reply when a server cannot stream.
+
+**Test connection** sends a real streamed request (and, when tools are on, a real tool call and its result). A provider shows
+*connected* in the list only after that test passed with its current address, key, model and protocol; changing any of them
+means testing again. If the selected protocol fails, the test tries the other one and switches when it works. Errors say what
+to check (key, Base URL ending in `/v1`, protocol, quota). Jarvis AI is in the provider list (`https://jarvisai.to/v1`,
+Responses); paste your key, fetch the models, pick one and press Test connection.
+
 ## Web chat team
 
 Settings → Plugins → **Web chat team** takes the links of up to two chat websites (for example ChatGPT and Claude) and,
